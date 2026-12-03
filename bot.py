@@ -5,6 +5,8 @@ shuning uchun bitta video ikki marta kelmaydi.
 """
 import os
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -36,9 +38,17 @@ def save_sent(sent):
 
 
 def fetch_feed():
+    # YouTube lentasi ba'zan vaqtincha 404/500 qaytaradi - 3 marta qayta urinamiz
     req = urllib.request.Request(FEED_URL, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return ET.fromstring(r.read())
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return ET.fromstring(r.read())
+        except urllib.error.URLError as e:
+            if attempt == 2:
+                raise
+            print(f"Lenta ochilmadi ({e}), 20 soniyadan keyin qayta urinaman")
+            time.sleep(20)
 
 
 def send_telegram(token, chat_id, text):

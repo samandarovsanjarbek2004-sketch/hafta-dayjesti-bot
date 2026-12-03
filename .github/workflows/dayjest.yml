@@ -1,9 +1,15 @@
 name: Hafta dayjesti
 
 on:
+  # Asosiy jadval: Cloudflare Worker (ai-dayjest-bot) har 2 soatda workflow_dispatch qiladi,
+  # chunki GitHub'ning o'z jadvali soatlab kechikadi. Quyidagisi faqat zaxira.
   schedule:
-    - cron: "17 */2 * * *"   # har 2 soatda
+    - cron: "17 */2 * * *"
   workflow_dispatch:          # qo'lda ishga tushirish tugmasi
+
+concurrency:
+  group: dayjest            # bir vaqtda ikki nusxa ishlab, bitta videoni 2 marta yubormasin
+  cancel-in-progress: false
 
 permissions:
   contents: write
