@@ -6,11 +6,14 @@ shuning uchun bitta video ikki marta kelmaydi.
 Yangi kanal qo'shish: CHANNELS ro'yxatiga yozuv qo'shing.
   pattern=None  -> kanalning barcha yangi videolari keladi
   pattern=regex -> faqat sarlavhasi mos keladiganlari keladi
+Faqat uzun videolar lentasi (UULF pleylisti) o'qiladi, shuning uchun ko'p shorts chiqaradigan
+kanallarda ham uzun videolar 15 talik lentadan siqib chiqmaydi.
 Shorts (qisqa videolar) va hali boshlanmagan premyera/jonli efirlar o'tkazib yuboriladi;
 premyera boshlangach video odatdagidek keladi.
 """
 import os
 import re
+from datetime import datetime, timedelta, timezone
 import time
 import urllib.error
 import urllib.parse
@@ -43,7 +46,10 @@ CHANNELS = [
 ]
 
 SENT_FILE = "sent.txt"
-SEEDED = "seeded:"  # sent.txt dagi belgi: kanal ro'yxati boshlang'ich holatga keltirilgan
+# sent.txt dagi belgi: kanal ro'yxati (uzun videolar lentasi bo'yicha) boshlang'ich holatga keltirilgan
+SEEDED = "seeded-long:"
+# Kanal yangi qo'shilganda shundan yangiroq videolar baribir yuboriladi (2 soatlik oraliq + zaxira)
+SEED_GRACE = timedelta(hours=6)
 NS = {
     "a": "http://www.w3.org/2005/Atom",
     "yt": "http://www.youtube.com/xml/schemas/2015",
@@ -64,9 +70,8 @@ def save_sent(sent):
         f.write("\n".join(sorted(sent)) + "\n")
 
 
-def fetch_feed(channel_id):
+def get_xml(url):
     # YouTube lentasi ba'zan vaqtincha 404/500 qaytaradi - 3 marta qayta urinamiz
-    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     req = urllib.request.Request(url, headers=HEADERS)
     for attempt in range(3):
         try:
@@ -77,6 +82,15 @@ def fetch_feed(channel_id):
                 raise
             print(f"Lenta ochilmadi ({e}), 20 soniyadan keyin qayta urinaman")
             time.sleep(20)
+
+
+def fetch_feed(channel_id):
+    """Avval faqat uzun videolar lentasi, u ochilmasa - kanalning umumiy lentasi."""
+    try:
+        return get_xml("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF" + channel_id[2:])
+    except urllib.error.URLError as e:
+        print(f"{channel_id}: uzun videolar lentasi ochilmadi ({e}), umumiy lentani o'qiyman")
+        return get_xml("https://www.youtube.com/feeds/videos.xml?channel_id=" + channel_id)
 
 
 def send_telegram(token, chat_id, text):
@@ -138,12 +152,14 @@ def main():
 
         marker = SEEDED + channel["id"]
         if marker not in sent:
-            # Kanal yangi qo'shilgan: eski videolar yuborilmaydi, faqat bundan keyingilari
-            sent.update(v[1] for v in new)
+            # Kanal yangi qo'shilgan: eski videolar yuborilmaydi, faqat oxirgi soatlardagilari
+            cutoff = (datetime.now(timezone.utc) - SEED_GRACE).isoformat()
+            old = [v for v in new if v[0] < cutoff]
+            sent.update(v[1] for v in old)
             sent.add(marker)
             save_sent(sent)
-            print(f"[{channel['name']}] qo'shildi, {len(new)} ta eski video o'tkazib yuborildi.")
-            continue
+            new = [v for v in new if v[0] >= cutoff]
+            print(f"[{channel['name']}] qo'shildi, {len(old)} ta eski video o'tkazib yuborildi.")
 
         for _, video_id, title, _ in new:
             send_telegram(token, chat_id,
