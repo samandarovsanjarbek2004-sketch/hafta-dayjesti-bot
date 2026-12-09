@@ -10,7 +10,11 @@ Faqat uzun videolar lentasi (UULF pleylisti) o'qiladi, shuning uchun ko'p shorts
 kanallarda ham uzun videolar 15 talik lentadan siqib chiqmaydi.
 Shorts (qisqa videolar) va hali boshlanmagan premyera/jonli efirlar o'tkazib yuboriladi;
 premyera boshlangach video odatdagidek keladi.
+
+SEARCHES: kanaldan qat'i nazar, ma'lum odam ishtirokidagi yangi uzun videolar (YouTube qidiruvi).
+Odam ismi sarlavhada, hamkorlik kanalida yoki tavsifda bo'lishi kerak.
 """
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -45,6 +49,20 @@ CHANNELS = [
     {"name": "Ziyokhonov | Context", "id": "UCDsuRDK62DjCJrM4FsPzBmw", "emoji": "🎙", "pattern": None},
 ]
 
+# Kanaldan qat'i nazar shu odam qatnashgan yangi videolar (podkast = kamida min_minutes daqiqa)
+SEARCHES = [
+    {
+        "key": "aziz-rahimov",
+        "name": "Aziz Rahimov ishtirokida",
+        "emoji": "🎧",
+        "queries": ["Aziz Rahimov", "Aziz Rakhimov", "Азиз Рахимов"],
+        "person": re.compile(r"aziz\W{1,3}ra(h|kh|x)imov|азиз\W{1,3}ра[хҳ]имов", re.IGNORECASE),
+        "min_minutes": 20,
+    },
+]
+# Qidiruv natijalari sana bo'yicha qat'iy tartiblanmaydi - eski video "yangi" bo'lib qolmasin
+RECENT = re.compile(r"\b(second|minute|hour)s?\b|\b[1-3] days?\b", re.IGNORECASE)
+
 SENT_FILE = "sent.txt"
 # sent.txt dagi belgi: kanal ro'yxati (uzun videolar lentasi bo'yicha) boshlang'ich holatga keltirilgan
 SEEDED = "seeded-long:"
@@ -56,6 +74,7 @@ NS = {
     "m": "http://search.yahoo.com/mrss/",
 }
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "CONSENT=YES+1"}
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
 
 
 def load_sent():
@@ -132,6 +151,85 @@ def matching_videos(channel):
     return sorted(videos)
 
 
+def _text(node):
+    if not node:
+        return ""
+    return node.get("simpleText") or "".join(r.get("text", "") for r in node.get("runs", []))
+
+
+def _video_renderers(obj):
+    if isinstance(obj, dict):
+        if "videoRenderer" in obj:
+            yield obj["videoRenderer"]
+        for v in obj.values():
+            yield from _video_renderers(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _video_renderers(v)
+
+
+def _minutes(length):
+    parts = [int(x) for x in length.split(":") if x.isdigit()]
+    total = 0
+    for x in parts:
+        total = total * 60 + x
+    return total / 60
+
+
+def search_videos(search):
+    """Qidiruvdagi mos videolar: [(published_text, id, title, channel)]. Premyeralarda davomiylik yo'q - o'tadi."""
+    found = {}
+    for q in search["queries"]:
+        url = ("https://www.youtube.com/results?search_query=" + urllib.parse.quote(q)
+               + "&sp=CAI%253D")  # yuklangan sana bo'yicha
+        req = urllib.request.Request(url, headers={**HEADERS, "User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            page = r.read().decode("utf-8", "replace")
+        m = re.search(r"var ytInitialData = (\{.*?\});</script>", page)
+        if not m:
+            raise RuntimeError(f"qidiruv sahifasi tushunarsiz ({q})")
+        for v in _video_renderers(json.loads(m.group(1))):
+            length = _text(v.get("lengthText"))
+            if not length or _minutes(length) < search["min_minutes"]:
+                continue  # shorts, qisqa klip yoki hali boshlanmagan premyera
+            title = _text(v.get("title"))
+            channel = _text(v.get("ownerText"))
+            snippet = " ".join(_text(s.get("snippetText")) for s in v.get("detailedMetadataSnippets", []))
+            if not search["person"].search(f"{title} | {channel} | {snippet}"):
+                continue
+            found[v["videoId"]] = (_text(v.get("publishedTimeText")), v["videoId"], title, channel)
+    return list(found.values())
+
+
+def check_searches(token, chat_id, sent):
+    failed = []
+    for search in SEARCHES:
+        try:
+            videos = search_videos(search)
+        except Exception as e:
+            print(f"[{search['name']}] qidiruv xatosi: {e}")
+            failed.append(search["name"])
+            continue
+        marker = "seeded-search:" + search["key"]
+        new = [v for v in videos if v[1] not in sent]
+        if marker not in sent:
+            sent.update(v[1] for v in new)  # birinchi marta: topilganlarning hammasi eski
+            sent.add(marker)
+            save_sent(sent)
+            print(f"[{search['name']}] qo'shildi, {len(new)} ta eski video o'tkazib yuborildi.")
+            continue
+        for published, video_id, title, channel in new:
+            if not RECENT.search(published):
+                sent.add(video_id)  # eski video qidiruvda endi ko'rindi - yubormaymiz
+                continue
+            send_telegram(token, chat_id,
+                          f"{search['emoji']} {search['name']}\n{channel}: {title}\nhttps://youtu.be/{video_id}")
+            sent.add(video_id)
+            save_sent(sent)
+            print(f"[{search['name']}] yuborildi: {channel}: {title}")
+    return failed
+
+
 def main():
     token = os.environ["TG_TOKEN"]
     chat_id = os.environ["TG_CHAT_ID"]
@@ -171,10 +269,11 @@ def main():
         if not new:
             print(f"[{channel['name']}] yangi video yo'q.")
 
+    failed += check_searches(token, chat_id, sent)  # kanallardan keyin: o'sha videolar qayta kelmaydi
     save_sent(sent)
     if failed:
         print(f"Ochilmagan kanallar: {', '.join(failed)} (keyingi safar yana tekshiriladi)")
-    if len(failed) == len(CHANNELS):
+    if len(failed) == len(CHANNELS) + len(SEARCHES):
         raise SystemExit("Birorta ham kanal ochilmadi")
 
 
