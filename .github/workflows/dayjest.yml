@@ -6,11 +6,6 @@ on:
   schedule:
     - cron: "17 */2 * * *"
   workflow_dispatch:          # qo'lda ishga tushirish tugmasi
-    inputs:
-      backfill_days:
-        description: "Oxirgi necha kunlik podkastlarni qayta yuborish (bo'sh = oddiy tekshiruv)"
-        required: false
-        default: ""
 
 concurrency:
   group: dayjest            # bir vaqtda ikki nusxa ishlab, bitta videoni 2 marta yubormasin
@@ -30,7 +25,6 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          BACKFILL_DAYS: ${{ inputs.backfill_days }}
 
       - name: Yuborilganlar ro'yxatini saqlash
         if: always()
