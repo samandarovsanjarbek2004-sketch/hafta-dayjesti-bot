@@ -230,11 +230,58 @@ def check_searches(token, chat_id, sent):
     return failed
 
 
+def age_days(published_text):
+    """Qidiruvdagi "3 days ago", "Streamed 5 hours ago" kabi matndan kunlar soni (bilinmasa None)."""
+    m = re.search(r"(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago", published_text)
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return n * {"second": 1 / 86400, "minute": 1 / 1440, "hour": 1 / 24, "day": 1,
+                "week": 7, "month": 30, "year": 365}[unit]
+
+
+def backfill(token, chat_id, sent, days):
+    """Qo'lda: podkast kanallari va qidiruvlardagi oxirgi `days` kunlik videolarni qayta yuborish.
+    Kun.uz (pattern bor kanallar) o'tkazib yuboriladi - ular allaqachon kelgan."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    items, done = [], set()
+    for channel in CHANNELS:
+        if channel["pattern"]:
+            continue
+        for published, video_id, title, views in matching_videos(channel):
+            if published >= cutoff and not (views == "0" and is_upcoming(video_id)):
+                items.append((published, video_id, f"{channel['emoji']} {channel['name']}\n{title}"))
+                done.add(video_id)
+    now = datetime.now(timezone.utc)
+    for search in SEARCHES:
+        for published, video_id, title, channel in search_videos(search):
+            age = age_days(published)
+            if video_id in done or age is None or age > days:
+                continue
+            when = (now - timedelta(days=age)).isoformat()
+            items.append((when, video_id, f"{search['emoji']} {search['name']}\n{channel}: {title}"))
+            done.add(video_id)
+
+    items.sort()
+    print(f"Oxirgi {days} kunda {len(items)} ta video:")
+    for _, video_id, text in items:
+        send_telegram(token, chat_id, f"{text}\nhttps://youtu.be/{video_id}")
+        sent.add(video_id)
+        print("  yuborildi:", text.replace("\n", " | "))
+        time.sleep(1)
+    save_sent(sent)
+
+
 def main():
     token = os.environ["TG_TOKEN"]
     chat_id = os.environ["TG_CHAT_ID"]
     sent = load_sent()
     failed = []
+
+    days = os.environ.get("BACKFILL_DAYS", "").strip()
+    if days:
+        backfill(token, chat_id, sent, int(days))
+        return
 
     for channel in CHANNELS:
         try:
