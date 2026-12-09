@@ -1,4 +1,4 @@
-name: Hafta dayjesti
+name: YouTube videolar (Kun.uz + podkastlar)
 
 on:
   # Asosiy jadval: Cloudflare Worker (ai-dayjest-bot) har 2 soatda workflow_dispatch qiladi,

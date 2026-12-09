@@ -1,7 +1,13 @@
-"""Kun.uz YouTube kanalidan faqat "Hafta dayjesti" videolarini Telegramga yuboradi.
+"""Bir nechta YouTube kanalidagi yangi videolarni Telegramga havola qilib yuboradi.
 
-GitHub Actions har 2 soatda ishga tushiradi. Yuborilgan videolar sent.txt da saqlanadi,
+Cloudflare Worker har 2 soatda ishga tushiradi. Yuborilgan videolar sent.txt da saqlanadi,
 shuning uchun bitta video ikki marta kelmaydi.
+
+Yangi kanal qo'shish: CHANNELS ro'yxatiga yozuv qo'shing.
+  pattern=None  -> kanalning barcha yangi videolari keladi
+  pattern=regex -> faqat sarlavhasi mos keladiganlari keladi
+Shorts (qisqa videolar) va hali boshlanmagan premyera/jonli efirlar o'tkazib yuboriladi;
+premyera boshlangach video odatdagidek keladi.
 """
 import os
 import re
@@ -11,18 +17,39 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-CHANNEL_ID = "UCVPst_iSyaVYpuOP4ogRhlw"  # KunUZ rasmiy kanali
-FEED_URL = f"https://www.youtube.com/feeds/videos.xml?channel_id={CHANNEL_ID}"
-
-# Sarlavhada "Hafta dayjesti" (lotin yoki kirill) bo'lsa mos keladi.
-# "Kun dayjesti" kabi kunlik videolar o'tkazib yuboriladi.
-PATTERN = re.compile(r"(hafta|ҳафта|хафта)\W{0,3}(dayjest|дайжест)", re.IGNORECASE)
+CHANNELS = [
+    {
+        "name": "Kun.uz — Hafta dayjesti",
+        "id": "UCVPst_iSyaVYpuOP4ogRhlw",  # KunUZ rasmiy kanali
+        "emoji": "📺",
+        # "Kun dayjesti" kabi kunlik videolar o'tkazib yuboriladi
+        "pattern": re.compile(r"(hafta|ҳафта|хафта)\W{0,3}(dayjest|дайжест)", re.IGNORECASE),
+    },
+    # Podkastlar - barcha yangi videolar
+    {"name": "SALYAMOV", "id": "UCz6t7comDdKdoiKStWq-SBQ", "emoji": "🎙", "pattern": None},
+    {"name": "Sayohatchi Abu", "id": "UCdRYJa00fHaOajSkaflf5fw", "emoji": "🎙", "pattern": None},
+    {"name": "NmaGap", "id": "UC0iyxdzqjDgajBX8KJBhd7Q", "emoji": "🎙", "pattern": None},
+    {"name": "Xay mayli", "id": "UCE4u-fVbUrC7KywxFybnjcQ", "emoji": "🎙", "pattern": None},
+    {"name": "Jamshidxon Ziyoxonov", "id": "UCdsDlBCBCKMiUUvc8zBWOVQ", "emoji": "🎙", "pattern": None},
+    {"name": "SUBYEKTIV", "id": "UCsC7BrXVI11qE1gosuWIYCQ", "emoji": "🎙", "pattern": None},
+    {"name": "Fikr yetakchilari", "id": "UCxm6D4Zq-fQiyYyJEHtlarw", "emoji": "🎙", "pattern": None},
+    {"name": "XORAZMLI", "id": "UCovoW_rSx-ZdEsTAkvUAVFA", "emoji": "🎙", "pattern": None},
+    {"name": "Asoschilar Podcast", "id": "UC7zzAjof5CuVqJmfz0qzXeQ", "emoji": "🎙", "pattern": None},
+    {"name": "Replay_team", "id": "UCKpBYIUBFBzPspDufV_AKuA", "emoji": "🎙", "pattern": None},
+    {"name": "Alohida mavzu", "id": "UCoWnSup-1J9r26_E0S5nLBQ", "emoji": "🎙", "pattern": None},
+    {"name": "Aziz Rakhimov", "id": "UCu7wZfnuPLXPFvCVpn2zG3Q", "emoji": "🎙", "pattern": None},
+    {"name": "MAYDON", "id": "UCvkGiBj5BSL8ebFWwVKCFWg", "emoji": "🎙", "pattern": None},
+    {"name": "Ziyokhonov | Context", "id": "UCDsuRDK62DjCJrM4FsPzBmw", "emoji": "🎙", "pattern": None},
+]
 
 SENT_FILE = "sent.txt"
+SEEDED = "seeded:"  # sent.txt dagi belgi: kanal ro'yxati boshlang'ich holatga keltirilgan
 NS = {
     "a": "http://www.w3.org/2005/Atom",
     "yt": "http://www.youtube.com/xml/schemas/2015",
+    "m": "http://search.yahoo.com/mrss/",
 }
+HEADERS = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "CONSENT=YES+1"}
 
 
 def load_sent():
@@ -37,9 +64,10 @@ def save_sent(sent):
         f.write("\n".join(sorted(sent)) + "\n")
 
 
-def fetch_feed():
+def fetch_feed(channel_id):
     # YouTube lentasi ba'zan vaqtincha 404/500 qaytaradi - 3 marta qayta urinamiz
-    req = urllib.request.Request(FEED_URL, headers={"User-Agent": "Mozilla/5.0"})
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    req = urllib.request.Request(url, headers=HEADERS)
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -58,28 +86,80 @@ def send_telegram(token, chat_id, text):
         r.read()
 
 
+def is_upcoming(video_id):
+    """Premyera yoki jonli efir hali boshlanmaganmi. Aniqlab bo'lmasa ham True (keyinroq yana tekshiriladi)."""
+    try:
+        req = urllib.request.Request(f"https://www.youtube.com/watch?v={video_id}", headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            page = r.read().decode("utf-8", "replace")
+    except Exception as e:
+        print(f"{video_id} sahifasi ochilmadi ({e}), keyinroq tekshiraman")
+        return True
+    if '"isUpcoming":true' in page or '"status":"LIVE_STREAM_OFFLINE"' in page:
+        return True
+    return '"status":"OK"' not in page
+
+
+def matching_videos(channel):
+    """Kanal lentasidagi mos videolar, eskisidan yangisiga: [(published, id, title, views)]."""
+    videos = []
+    for entry in fetch_feed(channel["id"]).findall("a:entry", NS):
+        video_id = entry.find("yt:videoId", NS).text
+        title = entry.find("a:title", NS).text or ""
+        published = entry.find("a:published", NS).text or ""
+        link = entry.find("a:link", NS)
+        if link is not None and "/shorts/" in link.get("href", ""):
+            continue
+        if channel["pattern"] and not channel["pattern"].search(title):
+            continue
+        stats = entry.find("m:group/m:community/m:statistics", NS)
+        views = stats.get("views") if stats is not None else None
+        videos.append((published, video_id, title, views))
+    return sorted(videos)
+
+
 def main():
     token = os.environ["TG_TOKEN"]
     chat_id = os.environ["TG_CHAT_ID"]
     sent = load_sent()
+    failed = []
 
-    new_videos = []
-    for entry in fetch_feed().findall("a:entry", NS):
-        video_id = entry.find("yt:videoId", NS).text
-        title = entry.find("a:title", NS).text or ""
-        published = entry.find("a:published", NS).text or ""
-        if video_id not in sent and PATTERN.search(title):
-            new_videos.append((published, video_id, title))
+    for channel in CHANNELS:
+        try:
+            videos = matching_videos(channel)
+        except Exception as e:  # bitta kanal ishlamasa, qolganlari baribir tekshirilsin
+            print(f"[{channel['name']}] xato: {e}")
+            failed.append(channel["name"])
+            continue
 
-    for _, video_id, title in sorted(new_videos):  # eskisidan yangisiga
-        send_telegram(token, chat_id, f"📺 {title}\nhttps://youtu.be/{video_id}")
-        sent.add(video_id)
-        save_sent(sent)  # keyingisi xato bersa ham, bu yuborilgani saqlanib qolsin
-        print("Yuborildi:", title)
+        # Premyera lentada 0 ko'rish bilan oldindan chiqadi - faqat shundaylar sahifasini tekshiramiz
+        new = [v for v in videos
+               if v[1] not in sent and not (v[3] == "0" and is_upcoming(v[1]))]
 
-    if not new_videos:
-        print("Yangi Hafta dayjesti yo'q.")
+        marker = SEEDED + channel["id"]
+        if marker not in sent:
+            # Kanal yangi qo'shilgan: eski videolar yuborilmaydi, faqat bundan keyingilari
+            sent.update(v[1] for v in new)
+            sent.add(marker)
+            save_sent(sent)
+            print(f"[{channel['name']}] qo'shildi, {len(new)} ta eski video o'tkazib yuborildi.")
+            continue
+
+        for _, video_id, title, _ in new:
+            send_telegram(token, chat_id,
+                          f"{channel['emoji']} {channel['name']}\n{title}\nhttps://youtu.be/{video_id}")
+            sent.add(video_id)
+            save_sent(sent)  # keyingisi xato bersa ham, bu yuborilgani saqlanib qolsin
+            print(f"[{channel['name']}] yuborildi: {title}")
+
+        if not new:
+            print(f"[{channel['name']}] yangi video yo'q.")
+
     save_sent(sent)
+    if failed:
+        print(f"Ochilmagan kanallar: {', '.join(failed)} (keyingi safar yana tekshiriladi)")
+    if len(failed) == len(CHANNELS):
+        raise SystemExit("Birorta ham kanal ochilmadi")
 
 
 if __name__ == "__main__":
