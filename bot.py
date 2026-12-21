@@ -47,6 +47,7 @@ CHANNELS = [
     {"name": "Aziz Rakhimov", "id": "UCu7wZfnuPLXPFvCVpn2zG3Q", "emoji": "🎙", "pattern": None},
     {"name": "MAYDON", "id": "UCvkGiBj5BSL8ebFWwVKCFWg", "emoji": "🎙", "pattern": None},
     {"name": "Ziyokhonov | Context", "id": "UCDsuRDK62DjCJrM4FsPzBmw", "emoji": "🎙", "pattern": None},
+    {"name": "Lolazor podkasti", "id": "UCfTIt5k6iLigoAT53ttRJvQ", "emoji": "🎙", "pattern": None},
 ]
 
 # Kanaldan qat'i nazar shu odam qatnashgan yangi videolar (podkast = kamida min_minutes daqiqa)
