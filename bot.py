@@ -10,6 +10,7 @@ Faqat uzun videolar lentasi (UULF pleylisti) o'qiladi, shuning uchun ko'p shorts
 kanallarda ham uzun videolar 15 talik lentadan siqib chiqmaydi.
 Shorts (qisqa videolar) va hali boshlanmagan premyera/jonli efirlar o'tkazib yuboriladi;
 premyera boshlangach video odatdagidek keladi.
+Lenta ochilmasa (YouTube ba'zan 503 qaytaradi), videolar kanalning /videos sahifasidan o'qiladi.
 
 SEARCHES: kanaldan qat'i nazar, ma'lum odam ishtirokidagi yangi uzun videolar (YouTube qidiruvi).
 Odam ismi sarlavhada, hamkorlik kanalida yoki tavsifda bo'lishi kerak.
@@ -68,7 +69,10 @@ SEARCHES = [
     },
 ]
 # Qidiruv natijalari sana bo'yicha qat'iy tartiblanmaydi - eski video "yangi" bo'lib qolmasin
-RECENT = re.compile(r"\b(second|minute|hour)s?\b|\b[1-3] days?\b", re.IGNORECASE)
+SEARCH_MAX_AGE = timedelta(days=3)
+
+# Zaxira yo'lda (kanal sahifasi) shundan eski videolar olinmaydi - sahifada sent.txt da yo'q eski videolar ham bor
+PAGE_MAX_AGE = timedelta(days=3)
 
 SENT_FILE = "sent.txt"
 # sent.txt dagi belgi: kanal ro'yxati (uzun videolar lentasi bo'yicha) boshlang'ich holatga keltirilgan
@@ -97,26 +101,22 @@ def save_sent(sent):
 
 
 def get_xml(url):
-    # YouTube lentasi ba'zan vaqtincha 404/500 qaytaradi - 3 marta qayta urinamiz
+    # YouTube lentasi ba'zan vaqtincha 404/500 qaytaradi - yana bir marta urinamiz, keyin zaxira yo'lga o'tamiz
     req = urllib.request.Request(url, headers=HEADERS)
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return ET.fromstring(r.read())
         except urllib.error.URLError as e:
-            if attempt == 2:
+            if attempt == 1:
                 raise
-            print(f"Lenta ochilmadi ({e}), 20 soniyadan keyin qayta urinaman")
-            time.sleep(20)
+            print(f"Lenta ochilmadi ({e}), 5 soniyadan keyin qayta urinaman")
+            time.sleep(5)
 
 
 def fetch_feed(channel_id):
-    """Avval faqat uzun videolar lentasi, u ochilmasa - kanalning umumiy lentasi."""
-    try:
-        return get_xml("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF" + channel_id[2:])
-    except urllib.error.URLError as e:
-        print(f"{channel_id}: uzun videolar lentasi ochilmadi ({e}), umumiy lentani o'qiyman")
-        return get_xml("https://www.youtube.com/feeds/videos.xml?channel_id=" + channel_id)
+    """Faqat uzun videolar lentasi."""
+    return get_xml("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF" + channel_id[2:])
 
 
 def send_telegram(token, chat_id, text):
@@ -140,10 +140,86 @@ def is_upcoming(video_id):
     return '"status":"OK"' not in page
 
 
-def matching_videos(channel):
-    """Kanal lentasidagi mos videolar, eskisidan yangisiga: [(published, id, title, views)]."""
+def _find(obj, key):
+    """obj ichidagi barcha `key` qiymatlari (chuqurlikdan qat'i nazar)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                yield v
+            else:
+                yield from _find(v, key)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _find(v, key)
+
+
+def video_age(text):
+    """'14 hours ago' yoki '14h ago' -> timedelta. Hafta/oy/yil yoki sana bo'lmasa None."""
+    m = re.search(r"\b(\d+)\s*(s|sec|second|m|min|minute|h|hour|d|day)s? ago\b", text)
+    if not m:
+        return None
+    unit = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}[m.group(2)[0]]
+    return timedelta(**{unit: int(m.group(1))})
+
+
+def original_title(video_id, default):
+    """Sahifada sarlavha tarjima bo'lib chiqishi mumkin - asl sarlavhani oEmbed'dan olamiz."""
+    url = ("https://www.youtube.com/oembed?format=json&url="
+           + urllib.parse.quote(f"https://www.youtube.com/watch?v={video_id}", safe=""))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r).get("title") or default
+    except Exception:
+        return default
+
+
+def page_videos(channel_id):
+    """Zaxira yo'l: kanalning /videos sahifasidagi oxirgi 1-3 kunlik videolar: [(published, id, title, None)].
+
+    Sahifada 30 ta video bor va eskilari sent.txt da bo'lmasligi mumkin, shuning uchun faqat yangilari olinadi.
+    Davomiyligi ko'rsatilmaganlar (premyera, jonli efir) o'tkaziladi, Shorts bu sahifada bo'lmaydi."""
+    req = urllib.request.Request(f"https://www.youtube.com/channel/{channel_id}/videos?hl=en",
+                                 headers={**HEADERS, "User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        page = r.read().decode("utf-8", "replace")
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", page, re.DOTALL)
+    items = [v for v in _find(json.loads(m.group(1)), "lockupViewModel") if v.get("contentId")] if m else []
+    if not items:
+        raise RuntimeError("kanal sahifasi tushunarsiz")
+    now = datetime.now(timezone.utc)
+    videos, dated = [], 0
+    for v in items:
+        badges = [b.get("text", "") for b in _find(v.get("contentImage"), "thumbnailBadgeViewModel")]
+        if not any(re.fullmatch(r"\d+(:\d\d)+", b) for b in badges):
+            continue
+        meta = v.get("metadata", {}).get("lockupMetadataViewModel", {})
+        texts = [t for ps in _find(meta, "metadataParts") for p in ps
+                 for t in (p.get("accessibilityLabel") or "", p.get("text", {}).get("content") or "")]
+        dated += any(t.endswith("ago") for t in texts)
+        age = next((a for a in map(video_age, texts) if a is not None), None)
+        if age is None or age > PAGE_MAX_AGE:
+            continue
+        published = (now - age).isoformat()
+        title = original_title(v["contentId"], meta.get("title", {}).get("content", ""))
+        videos.append((published, v["contentId"], title, None))
+    if not dated:
+        raise RuntimeError("kanal sahifasida sanalar topilmadi (YouTube ko'rinishi o'zgargan)")
+    return videos
+
+
+def matching_videos(channel, seeded=True):
+    """Kanaldagi mos videolar, eskisidan yangisiga: [(published, id, title, views)]."""
+    try:
+        feed = fetch_feed(channel["id"])
+    except (urllib.error.URLError, ET.ParseError, TimeoutError) as e:
+        if not seeded:
+            raise  # yangi qo'shilgan kanal: eskilarini belgilash uchun to'liq lenta kerak
+        print(f"[{channel['name']}] lenta ochilmadi ({e}), kanal sahifasidan o'qiyman")
+        return sorted(v for v in page_videos(channel["id"])
+                      if not channel["pattern"] or channel["pattern"].search(v[2]))
     videos = []
-    for entry in fetch_feed(channel["id"]).findall("a:entry", NS):
+    for entry in feed.findall("a:entry", NS):
         video_id = entry.find("yt:videoId", NS).text
         title = entry.find("a:title", NS).text or ""
         published = entry.find("a:published", NS).text or ""
@@ -226,7 +302,8 @@ def check_searches(token, chat_id, sent):
             print(f"[{search['name']}] qo'shildi, {len(new)} ta eski video o'tkazib yuborildi.")
             continue
         for published, video_id, title, channel in new:
-            if not RECENT.search(published):
+            age = video_age(published)
+            if age is None or age > SEARCH_MAX_AGE:
                 sent.add(video_id)  # eski video qidiruvda endi ko'rindi - yubormaymiz
                 continue
             send_telegram(token, chat_id,
@@ -245,7 +322,7 @@ def main():
 
     for channel in CHANNELS:
         try:
-            videos = matching_videos(channel)
+            videos = matching_videos(channel, SEEDED + channel["id"] in sent)
         except Exception as e:  # bitta kanal ishlamasa, qolganlari baribir tekshirilsin
             print(f"[{channel['name']}] xato: {e}")
             failed.append(channel["name"])
